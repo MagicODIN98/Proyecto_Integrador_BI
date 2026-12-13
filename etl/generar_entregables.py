@@ -62,10 +62,16 @@ def decl(r,src):
     z['_hoja']=src
     return z
 
+
 def main():
     for carpeta in (OUT4, OUT46, OUT5, TEST):
-    carpeta.mkdir(parents=True, exist_ok=True)
-    if not SOURCE.exists(): raise FileNotFoundError(f'Fuente original no encontrada: {SOURCE}')
+        carpeta.mkdir(parents=True, exist_ok=True)
+
+    if not SOURCE.exists():
+        raise FileNotFoundError(
+            f'Fuente original no encontrada: {SOURCE}'
+        )
+
     inputs=read_sheets(SOURCE,SHEETS)
     before={s:{'filas':len(inputs[s])} for s in SHEETS}
     rejected=[];accepted={s:[] for s in SHEETS}; log=[]
