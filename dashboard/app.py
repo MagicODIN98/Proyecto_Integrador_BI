@@ -185,8 +185,13 @@ agotados = int((inv["Disponible"] == 0).sum())
 porcentaje_agotados = 100*agotados/len(inv) if len(inv) else None
 
 st.info(f"Origen seleccionado: {origen}. Registros visibles: {len(vista)} líneas de venta.")
-resumen, detalle, calidad = st.tabs(["📊 Resumen ejecutivo", "🔍 Análisis detallado", "🛡️ Calidad y limitaciones"])
 
+resumen, detalle, calidad, inventario = st.tabs([
+    "📊 Resumen ejecutivo",
+    "🔍 Análisis detallado",
+    "🛡️ Calidad y limitaciones",
+    "📦 Inventario"
+])
 with resumen:
     a,b,c = st.columns(3)
     a.metric("Ventas netas", pesos(netas))
@@ -248,5 +253,7 @@ with calidad:
     st.warning("Limitación: la fuente real contiene menos de 1,000 líneas de venta; el equipo deberá gestionar la excepción prevista en la guía.")
     if archivo is None:
         st.error("Este modo utiliza datos completamente ficticios. No atribuyas cifras o conclusiones al negocio real.")
-
+with inventario:
+    from vista_inventario import mostrar_inventario
+    mostrar_inventario()
 st.caption("Proyecto integrador de Inteligencia de Negocios · MVP en revisión · Sin login ni sistema de captura de ventas")
