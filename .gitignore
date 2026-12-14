@@ -216,3 +216,16 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# =========================================
+# TOP SPORT - DATOS PRIVADOS Y GENERADOS
+# =========================================
+
+01_FUENTES_PRIVADAS/
+*.xlsx
+*.xls
+*.csv
+*.sqlite
+*.db
+*.pbix
+*.zip
