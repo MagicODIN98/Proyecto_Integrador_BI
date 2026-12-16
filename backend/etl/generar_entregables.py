@@ -1,23 +1,16 @@
 #!/usr/bin/env python3
-"""Top Sport: ETL, bitácora, conciliación y modelo dimensional reproducibles.
-Sólo Python 3 (biblioteca estándar). Ejecutar: python generar_entregables.py
-Procesa el XLSX original, documenta aceptados y rechazados, verifica importes,
-construye y comprueba un modelo SQLite, y exporta tablas como CSV.
+"""Top Sport: ETL del Excel original a PostgreSQL (modelo de sql/01).
+Uso, desde la raíz:  python backend/etl/generar_entregables.py "ruta/al/Excel.xlsx"
+Conexión: variable DB_URL o .streamlit/secrets.toml. Repetir la carga no duplica.
 """
 from pathlib import Path
 from decimal import Decimal, InvalidOperation
-from datetime import datetime, timedelta
-from collections import Counter
-from zipfile import ZipFile
-import csv, sys, sqlite3, json, hashlib
+from datetime import date, datetime, timedelta
+import csv, sys, json, os, tomllib
 from xlsx_lector_stdlib import read_sheets
 
-BASE=Path(__file__).resolve().parent.parent
-SOURCE=BASE/'01_FUENTES_PRIVADAS'/'Top_Sport registro.xlsx'
-OUT4=BASE/'04_S04_LIMPIEZA'
-OUT46=BASE/'05_S04_CONCILIACION'
-OUT5=BASE/'06_S05_MODELO'
-TEST=BASE/'08_PRUEBAS'
+RAIZ=Path(__file__).resolve().parents[2]
+SALIDA=RAIZ/'salidas'/'etl'
 SHEETS=['Mujer','Hombre','Tenis','Tacos fútbol','Jerseys','Ropa interior','Accesorios','Ventas','Compras','Gastos','Proveedores']
 CATNAMES=SHEETS[:7]
 
@@ -63,17 +56,13 @@ def decl(r,src):
     return z
 
 
-def main():
-    for carpeta in (OUT4, OUT46, OUT5, TEST):
-        carpeta.mkdir(parents=True, exist_ok=True)
-
-    if not SOURCE.exists():
+def validar(origen):
+    if not origen.exists():
         raise FileNotFoundError(
-            f'Fuente original no encontrada: {SOURCE}'
+            f'Fuente original no encontrada: {origen}'
         )
 
-    inputs=read_sheets(SOURCE,SHEETS)
-    before={s:{'filas':len(inputs[s])} for s in SHEETS}
+    inputs=read_sheets(origen,SHEETS)
     rejected=[];accepted={s:[] for s in SHEETS}; log=[]
     providers=set(); skus=set(); folios=set(); sales_signatures=set()
     def validate_rows(s,fn):
@@ -140,104 +129,83 @@ def main():
         return r
     validate_rows('Gastos',expense)
     product_clean=[r for s in CATNAMES for r in accepted[s]]
-    cleaned={'catalogo_productos':product_clean,'ventas':accepted['Ventas'],'compras':accepted['Compras'],'gastos':accepted['Gastos'],'proveedores':accepted['Proveedores']}
-    for name,rows in cleaned.items():write_csv(OUT4/f'{name}_aceptados.csv',rows)
-    write_csv(OUT4/'registros_rechazados.csv',rejected,['fuente','fila_excel','identificador','motivo','datos_originales_json'])
-    def sumcol(rs,f):return sum((Decimal(str(r[f])) for r in rs),Decimal('0'))
-    sales_src=sumcol(inputs['Ventas'],'Cobrado');sales_ok=sumcol(accepted['Ventas'],'Cobrado')
-    purchases_src=sumcol(inputs['Compras'],'Importe');purchases_ok=sumcol(accepted['Compras'],'Importe')
-    gastos_src=sumcol(inputs['Gastos'],'Importe');gastos_ok=sumcol(accepted['Gastos'],'Importe')
-    def compare(name,rs,clean,field):
-        si=sumcol(rs,field);so=sumcol(clean,field)
-        return {'fuente':name,'filas_antes':len(rs),'filas_aceptadas':len(clean),'filas_rechazadas':len(rs)-len(clean),'importe_antes_MXN':money(si),'importe_aceptado_MXN':money(so),'diferencia_por_rechazos_MXN':money(si-so),'estado':'SIN_RECHAZOS' if si==so and len(rs)==len(clean) else 'REVISAR_RECHAZOS'}
-    conciliacion=[compare('Ventas',inputs['Ventas'],accepted['Ventas'],'Cobrado'),compare('Compras',inputs['Compras'],accepted['Compras'],'Importe'),compare('Gastos',inputs['Gastos'],accepted['Gastos'],'Importe')]
-    vm=[]
-    for r in accepted['Ventas']:
-        p=product_map[r['SKU']]
-        vm.append({**r,'CatalogoProductos.SKU':p['SKU'],'CatalogoProductos.Tipo':p['Tipo'],'CatalogoProductos.Marca':p['Marca'],'CatalogoProductos.Modelo / descripción':p['Modelo / descripción'],'Categoria_hoja':p['categoria_hoja']})
-    cm=[]
-    for r in accepted['Compras']:
-        p=product_map[r['SKU']]
-        cm.append({**r,'CatalogoProductos.SKU':p['SKU'],'CatalogoProductos.Tipo':p['Tipo'],'CatalogoProductos.Marca':p['Marca'],'Categoria_hoja':p['categoria_hoja']})
-    write_csv(OUT46/'ventas_integradas.csv',vm)
-    write_csv(OUT46/'compras_integradas.csv',cm)
-    integracion=[
-      {'fuente':'Ventas + Catálogo','filas_antes':len(accepted['Ventas']),'filas_despues':len(vm),'diferencia_filas':len(vm)-len(accepted['Ventas']),'importe_antes_MXN':money(sales_ok),'importe_despues_MXN':money(sumcol(vm,'Cobrado')),'diferencia_importe_MXN':money(sumcol(vm,'Cobrado')-sales_ok),'sin_SKU':sum(1 for r in vm if not r.get('CatalogoProductos.SKU'))},
-      {'fuente':'Compras + Catálogo y proveedores','filas_antes':len(accepted['Compras']),'filas_despues':len(cm),'diferencia_filas':len(cm)-len(accepted['Compras']),'importe_antes_MXN':money(purchases_ok),'importe_despues_MXN':money(sumcol(cm,'Importe')),'diferencia_importe_MXN':money(sumcol(cm,'Importe')-purchases_ok),'sin_SKU':sum(1 for r in cm if not r.get('CatalogoProductos.SKU'))}
-    ]
-    write_csv(OUT46/'conciliacion_original_limpio.csv',conciliacion)
-    write_csv(OUT46/'conciliacion_integracion.csv',integracion)    
-    # Modelo de datos dimensional: las existencias no son una serie temporal.
-    years=[r['fecha_iso'] for s in ['Ventas','Compras','Gastos'] for r in accepted[s]]
-    date0=datetime.fromisoformat(min(years)).date();date1=datetime.fromisoformat(max(years)).date()
-    weekdays=['Lunes','Martes','Miércoles','Jueves','Viernes','Sábado','Domingo']
-    months=['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre']
-    fechas=[];d=date0
-    while d<=date1:
-        fechas.append({'fecha_key':int(d.strftime('%Y%m%d')),'fecha':d.isoformat(),'anio':d.year,'mes':d.month,'nombre_mes':months[d.month-1],'trimestre':(d.month-1)//3+1,'dia_semana':weekdays[d.weekday()]});d+=timedelta(days=1)
-    suppliers=sorted(accepted['Proveedores'],key=lambda x:x['Proveedor'])
-    dim_prov=[];provkey={}
-    for k,r in enumerate(suppliers,1):
-        provkey[r['Proveedor']]=k
-        dim_prov.append({'proveedor_key':k,'proveedor':r['Proveedor'],'linea_que_surte':r['Línea que surte'],'ubicacion':r['Ubicación'],'condicion_pago':r['Condición de pago']})
-    dim_prod=[];prodkey={}
-    for k,r in enumerate(sorted(product_clean,key=lambda x:x['SKU']),1):
-        prodkey[r['SKU']]=k
-        dim_prod.append({'producto_key':k,'sku':r['SKU'],'categoria_hoja':r['categoria_hoja'],'tipo':r['Tipo'],'marca':r['Marca'],'modelo_descripcion':r['Modelo / descripción'],'color':r['Color'],'talla':r['Talla'],'proveedor_key':provkey[r['Proveedor']],'costo_catalogo':r['Costo'],'precio_catalogo':r['Precio']})
-    fventas=[]
-    for r in accepted['Ventas']:
-        qty=int(Decimal(r['Piezas']));cost=Decimal(r['Costo unit.']);
-        fventas.append({'venta_linea_key':r['linea_venta_id'],'fecha_key':int(r['fecha_iso'].replace('-','')),'producto_key':prodkey[r['SKU']],'ticket':r['Ticket'],'piezas':qty,'precio_unitario':r['Precio'],'descuento_total':r['Descuento'],'venta_neta':r['Cobrado'],'costo_unitario_historico':r['Costo unit.'],'costo_venta':money(qty*cost),'margen_bruto':r['Ganancia bruta'],'medio_pago':r['Pago'],'atendio':r['Atendió']})
-    fcompras=[]
-    for r in accepted['Compras']:
-        fcompras.append({'folio':r['Folio'],'fecha_key':int(r['fecha_iso'].replace('-','')),'producto_key':prodkey[r['SKU']],'proveedor_key':provkey[r['Proveedor']],'piezas':int(Decimal(r['Piezas'])),'costo_unitario':r['Costo unit.'],'importe':r['Importe'],'medio_pago':r['Pago'],'recibio':r['Recibió']})
-    fgastos=[{'gasto_key':r['gasto_id'],'fecha_key':int(r['fecha_iso'].replace('-','')),'concepto':r['Concepto'],'detalle':r['Detalle'],'importe':r['Importe'],'medio_pago':r['Pago'],'registro':r['Registró']} for r in accepted['Gastos']]
-    finventario=[{'producto_key':prodkey[r['SKU']],'inicial':r['Inicial'],'entradas':r['Entradas'],'salidas':r['Salidas'],'disponible':r['Disponible'],'minimo':r['Mínimo'],'valor_inventario':r['Valor inventario'],'situacion':r['Situación']} for r in product_clean]
-    model_tables={'dim_fecha':fechas,'dim_proveedor':dim_prov,'dim_producto':dim_prod,'fact_ventas':fventas,'fact_compras':fcompras,'fact_gastos':fgastos,'fact_inventario_actual':finventario}
-    for name,rows in model_tables.items():write_csv(OUT5/f'{name}.csv',rows)
-    sqlschema='''PRAGMA foreign_keys=ON;
-CREATE TABLE IF NOT EXISTS dim_fecha (fecha_key INTEGER PRIMARY KEY, fecha TEXT NOT NULL UNIQUE, anio INTEGER NOT NULL, mes INTEGER NOT NULL, nombre_mes TEXT NOT NULL, trimestre INTEGER NOT NULL, dia_semana TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS dim_proveedor (proveedor_key INTEGER PRIMARY KEY, proveedor TEXT NOT NULL UNIQUE, linea_que_surte TEXT, ubicacion TEXT, condicion_pago TEXT);
-CREATE TABLE IF NOT EXISTS dim_producto (producto_key INTEGER PRIMARY KEY, sku TEXT NOT NULL UNIQUE, categoria_hoja TEXT NOT NULL, tipo TEXT NOT NULL, marca TEXT NOT NULL, modelo_descripcion TEXT NOT NULL, color TEXT, talla TEXT, proveedor_key INTEGER NOT NULL REFERENCES dim_proveedor(proveedor_key), costo_catalogo REAL, precio_catalogo REAL);
-CREATE TABLE IF NOT EXISTS fact_ventas (venta_linea_key TEXT PRIMARY KEY, fecha_key INTEGER NOT NULL REFERENCES dim_fecha(fecha_key), producto_key INTEGER NOT NULL REFERENCES dim_producto(producto_key), ticket TEXT NOT NULL, piezas INTEGER NOT NULL CHECK(piezas>0), precio_unitario REAL NOT NULL, descuento_total REAL NOT NULL, venta_neta REAL NOT NULL, costo_unitario_historico REAL NOT NULL, costo_venta REAL NOT NULL, margen_bruto REAL NOT NULL, medio_pago TEXT, atendio TEXT);
-CREATE TABLE IF NOT EXISTS fact_compras (folio TEXT PRIMARY KEY, fecha_key INTEGER NOT NULL REFERENCES dim_fecha(fecha_key), producto_key INTEGER NOT NULL REFERENCES dim_producto(producto_key), proveedor_key INTEGER NOT NULL REFERENCES dim_proveedor(proveedor_key), piezas INTEGER NOT NULL CHECK(piezas>0), costo_unitario REAL NOT NULL, importe REAL NOT NULL, medio_pago TEXT, recibio TEXT);
-CREATE TABLE IF NOT EXISTS fact_gastos (gasto_key TEXT PRIMARY KEY, fecha_key INTEGER NOT NULL REFERENCES dim_fecha(fecha_key), concepto TEXT, detalle TEXT, importe REAL NOT NULL, medio_pago TEXT, registro TEXT);
-CREATE TABLE IF NOT EXISTS fact_inventario_actual (producto_key INTEGER PRIMARY KEY REFERENCES dim_producto(producto_key), inicial INTEGER, entradas INTEGER, salidas INTEGER, disponible INTEGER, minimo INTEGER, valor_inventario REAL, situacion TEXT);
-'''
-    (OUT5/'esquema_modelo.sql').write_text(sqlschema,encoding='utf-8')
-    db=OUT5/'top_sport_modelo_dimensional.sqlite'
-    if db.exists():db.unlink()
-    con=sqlite3.connect(db)
-    con.execute('PRAGMA foreign_keys=ON');con.executescript(sqlschema)
-    for name,rows in model_tables.items():
-        fields=list(rows[0]); placeholders=','.join('?'*len(fields))
-        con.executemany(f"INSERT INTO {name} ({','.join(fields)}) VALUES ({placeholders})",[[r.get(f) for f in fields] for r in rows])
-    con.commit()
-    for _ in range(2):
-        # Reaplicar carga demuestra idempotencia: no se crean filas adicionales.
-        for name,rows in model_tables.items():
-            fields=list(rows[0]); placeholders=','.join('?'*len(fields))
-            con.executemany(f"INSERT OR IGNORE INTO {name} ({','.join(fields)}) VALUES ({placeholders})",[[r.get(f) for f in fields] for r in rows])
-        con.commit()
-    orphans=con.execute('PRAGMA foreign_key_check').fetchall()
-    checks=[]
-    for name,rows in model_tables.items():
-        got=con.execute(f'SELECT COUNT(*) FROM {name}').fetchone()[0]
-        checks.append({'prueba':'COUNT_'+name,'esperado':len(rows),'obtenido':got,'resultado':'OK' if got==len(rows) else 'FALLA'})
-    checks.append({'prueba':'FOREIGN_KEY_CHECK','esperado':0,'obtenido':len(orphans),'resultado':'OK' if not orphans else 'FALLA'})
-    for nm,col,expected in [('fact_ventas','venta_neta',sales_ok),('fact_compras','importe',purchases_ok),('fact_gastos','importe',gastos_ok)]:
-        got=con.execute(f'SELECT SUM({col}) FROM {nm}').fetchone()[0]
-        valid=abs(Decimal(str(got))-expected)<Decimal('.001')
-        checks.append({'prueba':'SUM_'+nm,'esperado':money(expected),'obtenido':str(got),'resultado':'OK' if valid else 'FALLA'})
-    checks.append({'prueba':'VENTAS_NO_CORRESPONDEN_SKU','esperado':0,'obtenido':len([r for r in accepted['Ventas'] if r['SKU'] not in skus]),'resultado':'OK'})
-    checks.append({'prueba':'RECHAZADOS','esperado':0,'obtenido':len(rejected),'resultado':'OK' if not rejected else 'REVISAR'})
-    con.close()
-    write_csv(TEST/'resultados_pruebas.csv',checks)
-    write_csv(OUT4/'bitacora_calidad.csv',[{'origen':s,'filas_originales':len(inputs[s]),'filas_aceptadas':len(accepted[s]),'filas_rechazadas':len(inputs[s])-len(accepted[s]),'regla_general':'R01-R10; ver reglas_calidad.md'} for s in SHEETS])
-    summary={'archivo_fuente':'Top_Sport registro.xlsx','filas_catalogo':len(product_clean),'filas_ventas':len(accepted['Ventas']),'filas_compras':len(accepted['Compras']),'filas_gastos':len(accepted['Gastos']),'filas_proveedores':len(accepted['Proveedores']),'rechazados':len(rejected),'ventas_netas':money(sales_ok),'ganancia_bruta':money(sumcol(accepted['Ventas'],'Ganancia bruta')),'compras_importe':money(purchases_ok),'gastos_importe':money(gastos_ok),'filas_calendario':len(fechas),'fecha_inicial':str(date0),'fecha_final':str(date1),'todas_pruebas_ok':all(r['resultado']=='OK' for r in checks)}
-    (TEST/'resumen_validacion.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding='utf-8')
-    return summary
+    return inputs,accepted,rejected
+
+def url_base():
+    if os.environ.get('DB_URL'): return os.environ['DB_URL']
+    with open(RAIZ/'.streamlit'/'secrets.toml','rb') as f: return tomllib.load(f)['db_url']
+
+def cargar(con,ok):
+    if con.execute("SELECT to_regclass('dim_fecha')").fetchone()[0] is None:
+        con.execute((RAIZ/'sql'/'01_modelo_dimensional_top_sport.sql').read_text(encoding='utf-8'))
+    resumen={};conflictos=[]
+    def insertar(tabla,filas):
+        nuevas=0
+        for fila in filas:
+            marcas=','.join(['%s']*len(fila))
+            nuevas+=con.execute(f'INSERT INTO {tabla} VALUES ({marcas}) ON CONFLICT DO NOTHING',fila).rowcount
+        resumen[tabla]={'leidas':len(filas),'insertadas':nuevas,'ya_existian':len(filas)-nuevas}
+    def claves(tabla,columna,id_columna,valores):
+        """Respeta los ID existentes y numera solo lo nuevo."""
+        mapa=dict(con.execute(f'SELECT {columna},{id_columna} FROM {tabla}').fetchall())
+        siguiente=max(mapa.values(),default=0);nuevos=[]
+        for v in valores:
+            if v not in mapa:
+                siguiente+=1;mapa[v]=siguiente;nuevos.append(v)
+        return mapa,nuevos
+
+    movimientos=ok['Ventas']+ok['Compras']
+    fechas=[date.fromisoformat(r['fecha_iso']) for r in movimientos+ok['Gastos']]
+    dias=[(0,None,None,None,None,None)]
+    d=min(fechas)
+    while d<=max(fechas):
+        dias.append((int(d.strftime('%Y%m%d')),d,d.year,d.month,d.day,(d.month-1)//3+1));d+=timedelta(days=1)
+    insertar('dim_fecha',dias)
+
+    productos=[r for hoja in CATNAMES for r in ok[hoja]]
+    prov={r['Proveedor'].strip():r for r in ok['Proveedores']}
+    id_prov,nuevos=claves('dim_proveedor','nombre','id_proveedor',prov)
+    insertar('dim_proveedor',[(id_prov[n],n,prov[n].get('Línea que surte'),prov[n].get('Ubicación'),prov[n].get('Condición de pago')) for n in nuevos])
+    id_pago,nuevos=claves('dim_pago','metodo_pago','id_pago',dict.fromkeys(r['Pago'] for r in movimientos))
+    insertar('dim_pago',[(id_pago[n],n) for n in nuevos])
+    por_sku={r['SKU']:r for r in productos}
+    id_prod,nuevos=claves('dim_producto','sku','id_producto',por_sku)
+    insertar('dim_producto',[(id_prod[k],k,por_sku[k]['categoria_hoja'],por_sku[k]['Tipo'],por_sku[k]['Marca'],por_sku[k]['Modelo / descripción'],por_sku[k].get('Color'),por_sku[k].get('Talla')) for k in nuevos])
+
+    fecha=lambda r:int(r['fecha_iso'].replace('-',''))
+    entero=lambda r,k:int(Decimal(r[k]))
+    insertar('fact_inventario',[(0,id_prod[r['SKU']],id_prov[r['Proveedor'].strip()],money(Decimal(r['Costo'])),money(Decimal(r['Precio'])),
+        entero(r,'Inicial'),entero(r,'Entradas'),entero(r,'Salidas'),entero(r,'Disponible'),money(Decimal(r['Valor inventario'])),entero(r,'Mínimo'),r.get('Situación')) for r in productos])
+    ventas=[(r['_fila_excel']-1,r['Ticket'],fecha(r),id_prod[r['SKU']],id_pago[r['Pago']],entero(r,'Piezas'),r['Precio'],r['Descuento'],r['Cobrado'],r['Costo unit.'],r['Ganancia bruta'],r.get('Atendió')) for r in ok['Ventas']]
+    compras=[(r['_fila_excel']-1,r['Folio'],fecha(r),id_prod[r['SKU']],id_prov[r['Proveedor']],id_pago[r['Pago']],entero(r,'Piezas'),r['Costo unit.'],r['Importe'],r.get('Recibió')) for r in ok['Compras']]
+    insertar('fact_ventas',ventas);insertar('fact_compras',compras)
+    # Un ID ya ocupado por otra operación no debe perderse en silencio.
+    for tabla,clave,doc,filas in [('fact_ventas','id_venta','ticket',ventas),('fact_compras','id_compra','folio',compras)]:
+        actual={i:(t,p) for i,t,p in con.execute(f'SELECT {clave},{doc},id_producto FROM {tabla}').fetchall()}
+        conflictos+=[f'{tabla} id {f[0]} ({f[1]})' for f in filas if actual[f[0]]!=(f[1],f[3])]
+    return resumen,conflictos
+
+def main():
+    if len(sys.argv)!=2: sys.exit(__doc__)
+    import psycopg
+    inputs,ok,rechazados=validar(Path(sys.argv[1]))
+    SALIDA.mkdir(parents=True,exist_ok=True)
+    with (SALIDA/'registros_rechazados.csv').open('w',newline='',encoding='utf-8-sig') as f:
+        w=csv.DictWriter(f,fieldnames=['fuente','fila_excel','identificador','motivo','datos_originales_json']);w.writeheader();w.writerows(rechazados)
+    with psycopg.connect(url_base()) as con:   # todo o nada
+        carga,conflictos=cargar(con,ok)
+        # Conciliación: fuente, aceptados y lo que quedó en la base para esos ID.
+        sumas={}
+        for hoja,col,tabla,campo,clave in [('Ventas','Cobrado','fact_ventas','importe_cobrado','id_venta'),('Compras','Importe','fact_compras','importe_compra','id_compra')]:
+            en_base=con.execute(f'SELECT SUM({campo}) FROM {tabla} WHERE {clave}=ANY(%s)',([r['_fila_excel']-1 for r in ok[hoja]],)).fetchone()[0]
+            total=lambda filas:money(sum((Decimal(str(r[col])) for r in filas),Decimal(0)))
+            sumas[hoja]={'fuente':total(inputs[hoja]),'aceptado':total(ok[hoja]),'en_base':str(en_base)}
+        if conflictos: raise SystemExit('Carga cancelada, IDs en conflicto: '+'; '.join(conflictos[:10]))
+    resumen={'ejecutado':datetime.now().isoformat(timespec='seconds'),
+        'fuentes':{h:{'leidas':len(inputs[h]),'aceptadas':len(ok[h]),'rechazadas':len(inputs[h])-len(ok[h])} for h in SHEETS},
+        'carga':carga,'conciliacion_MXN':sumas}
+    (SALIDA/'resumen_carga.json').write_text(json.dumps(resumen,ensure_ascii=False,indent=2),encoding='utf-8')
+    print(json.dumps(resumen,ensure_ascii=False,indent=2))
 
 if __name__=='__main__':
-    res=main(); print(json.dumps(res,ensure_ascii=False,indent=2))
-    if not res['todas_pruebas_ok']:sys.exit(1)
+    main()

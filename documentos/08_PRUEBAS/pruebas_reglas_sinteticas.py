@@ -4,7 +4,7 @@ NO se mezclan estas filas sintéticas con el dataset real ni con rechazados real
 import csv
 from pathlib import Path
 import sys
-sys.path.insert(0,str(Path(__file__).resolve().parent.parent/'07_CODIGO'))
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'backend'/'etl'))
 from generar_entregables import required,num,date_iso,Reject
 
 cases=[
