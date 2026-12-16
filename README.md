@@ -6,8 +6,8 @@ Esta carpeta contiene una **primera interfaz funcional** del Sistema de Intelige
 
 En Windows, instalar Python 3.11 o superior, abrir una terminal en la raíz del repositorio y ejecutar:
 
-    py -3 -m pip install -r dashboard/requirements.txt
-    py -3 -m streamlit run dashboard/app.py
+    py -3 -m pip install -r requirements.txt
+    py -3 -m streamlit run frontend/dashboard/app.py
 
 Se abrirá una página local (normalmente http://localhost:8501).
 
@@ -35,3 +35,11 @@ Es una **versión inicial para revisión del equipo**, no la entrega final acred
 - informe, evidencia de aceptación y protección de datos.
 
 No se requiere un sistema de caja, registro de ventas, login, facturación ni tiempo real, según la guía del profesor.
+
+## Base de datos (PostgreSQL)
+
+1. Crear la base `top_sport` y ejecutar, en orden, los scripts 01, 02 (datos privados, no subir) y `sql/10_punto_de_venta.sql`.
+2. Copiar `.streamlit/secrets.toml.example` como `.streamlit/secrets.toml` y escribir la contraseña.
+3. Instalar y ejecutar desde la raíz del repositorio.
+
+La app ahora lee PostgreSQL, ya no el Excel, y tiene las páginas Vender, Inventario, Estadísticas y Calidad.
