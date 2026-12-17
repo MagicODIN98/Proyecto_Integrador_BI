@@ -229,3 +229,9 @@ __marimo__/
 *.db
 *.pbix
 *.zip
+
+.streamlit/secrets.toml
+*.backup
+.venv/
+__pycache__/
+*.pyc
